@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 헤드폰 모양 아이콘 (적응형 아이콘 전경, 108dp 캔버스) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#58C4DC"
+        android:pathData="M54,30C40.7,30 30,40.7 30,54L30,70C30,73.3 32.7,76 36,76L40,76C42.2,76 44,74.2 44,72L44,60C44,57.8 42.2,56 40,56L35,56L35,54C35,43.5 43.5,35 54,35C64.5,35 73,43.5 73,54L73,56L68,56C65.8,56 64,57.8 64,60L64,72C64,74.2 65.8,76 68,76L72,76C75.3,76 78,73.3 78,70L78,54C78,40.7 67.3,30 54,30Z" />
+</vector>

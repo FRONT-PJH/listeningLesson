@@ -1,0 +1,48 @@
+plugins {
+    id 'com.android.application'
+}
+
+def runNumber = (System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger()
+
+android {
+    namespace 'com.frontpjh.listeninglesson'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.frontpjh.listeninglesson'
+        minSdk 26
+        targetSdk 35
+        versionCode runNumber
+        versionName "1.0.${runNumber}"
+    }
+
+    // 모든 빌드를 같은 키로 서명해야 폰에서 "업데이트 설치"가 됩니다.
+    signingConfigs {
+        shared {
+            storeFile file('release-shared.keystore')
+            storePassword 'android'
+            keyAlias 'listeninglesson'
+            keyPassword 'android'
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.shared
+        }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.shared
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
