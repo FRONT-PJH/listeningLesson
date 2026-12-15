@@ -73,6 +73,8 @@ public class TtsService extends Service {
     private boolean initFailed = false;     // 기본 엔진까지 시작하지 못함
     private boolean networkFallback = false; // 인터넷 목소리가 실패해 기기 내장 목소리로 잠시 바꿨는지
     private int fallbackRetryGen = -1;       // 내장 목소리로 같은 줄을 다시 읽는 발화의 세대 번호
+    private String stuckKey = null;          // 대체 목소리로도 읽지 못해 멈춘 레슨
+    private int stuckLine = -1;              // 그 줄 (정상으로 다 읽으면 해제)
     private boolean destroyed = false;
     private String connectedEngine = "";    // 실제로 연결한 엔진 패키지(기본 엔진이면 그때의 기본값)
 
@@ -148,6 +150,9 @@ public class TtsService extends Service {
             enginePkg = null;
         }
         createTts(enginePkg);
+        String sk = prefs(this).getString("stuckKey", "");
+        stuckKey = sk.isEmpty() ? null : sk;
+        stuckLine = stuckKey == null ? -1 : prefs(this).getInt("stuckLine", -1);
 
         if (pendingPlay != null) {
             String p = pendingPlay;
@@ -607,13 +612,27 @@ public class TtsService extends Service {
         savePos();
         emitLine();
         updateSessionAndNotification();
+        int res;
         if (ln != null && ln.has("p")) {
-            tts.playSilentUtterance(ln.optLong("p", 1500L), TextToSpeech.QUEUE_FLUSH, id);
+            res = tts.playSilentUtterance(ln.optLong("p", 1500L), TextToSpeech.QUEUE_FLUSH, id);
         } else {
             String text = ln != null ? ln.optString("t", "") : "";
             if (text.trim().isEmpty()) text = " ";
             tts.setSpeechRate(rate);
-            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, id);
+            res = tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, id);
+        }
+        if (res == TextToSpeech.ERROR) {
+            // 엔진이 요청을 받지 못함(연결 끊김 등): 콜백이 오지 않으므로 직접 멈추고 알림.
+            // 줄을 넘기지 않음(넘기면 빈 소리로 레슨이 끝나 '들음'으로 기록될 수 있음).
+            main.post(() -> {
+                if (destroyed || g != gen || !"playing".equals(state)) return;
+                if (fallbackRetryGen == g) { // 내장 목소리로 다시 읽기도 못 함
+                    fallbackRetryGen = -1;
+                    setStuck(currentKey(), lineIdx);
+                }
+                pausePlayback();
+                emitError("음성 엔진이 응답하지 않아 멈췄어요. ▶를 다시 누르거나 🗣 목소리 고르기에서 목소리를 바꿔 주세요.");
+            });
         }
     }
 
@@ -625,6 +644,12 @@ public class TtsService extends Service {
     private void onUtteranceError(String id, int code) {
         if (!destroyed && ttsReady && isCurrentUtterance(id)) {
             boolean retrying = fallbackRetryGen == gen; // 내장 목소리로 다시 읽던 줄이 또 실패
+            if (lineIdx == stuckLine && currentKey().equals(stuckKey)) {
+                // 이미 한 번 멈췄던 줄을 다시 재생했는데 또 실패: 넘기지 않고 다시 멈춤
+                pausePlayback();
+                emitError("이 줄을 읽지 못해 다시 멈췄어요. 🗣 목소리 고르기에서 다른 목소리를 고르거나 다음으로 넘겨 주세요.");
+                return;
+            }
             Voice cur = null;
             try { cur = tts.getVoice(); } catch (Exception ignored) { }
             boolean netErr = code == TextToSpeech.ERROR_NETWORK || code == TextToSpeech.ERROR_NETWORK_TIMEOUT
@@ -642,12 +667,15 @@ public class TtsService extends Service {
             }
             if (netErr || retrying) {
                 fallbackRetryGen = -1;
+                // 내장 목소리로 다시 읽기까지 실패한 줄만 표시 (내장 목소리가 없어 멈춘 경우는
+                // 나중에 목소리를 설치하면 다시 대체할 수 있게 표시하지 않음)
+                if (retrying) setStuck(currentKey(), lineIdx);
                 pausePlayback(); // 지금 줄에서 멈춤(위치 저장)
                 emitError("인터넷이 필요한 목소리를 읽지 못해 멈췄어요. 통신이 되면 ▶를 누르거나, 🗣 목소리 고르기에서 기기 내장 목소리를 골라 주세요.");
                 return;
             }
         }
-        onUtteranceDone(id);
+        advanceAfter(id, false);
     }
 
     private boolean isCurrentUtterance(String id) {
@@ -662,6 +690,19 @@ public class TtsService extends Service {
     }
 
     private void onUtteranceDone(String id) {
+        advanceAfter(id, true);
+    }
+
+    /** 대체 목소리로도 읽지 못한 줄 표시. 앱을 다시 켜도 유지되도록 저장합니다. */
+    private void setStuck(String key, int line) {
+        stuckKey = key;
+        stuckLine = line;
+        if (key == null) prefs(this).edit().remove("stuckKey").remove("stuckLine").apply();
+        else prefs(this).edit().putString("stuckKey", key).putInt("stuckLine", line).apply();
+    }
+
+    /** 발화가 끝나면(ok=false면 실패했지만 건너뛰는 경우) 다음 줄로 넘어갑니다. */
+    private void advanceAfter(String id, boolean ok) {
         if (destroyed) return;
         if (id == null) return;
         int colon = id.indexOf(':');
@@ -670,6 +711,9 @@ public class TtsService extends Service {
         try { g = Integer.parseInt(id.substring(0, colon)); } catch (NumberFormatException e) { return; }
         if (g == fallbackRetryGen) fallbackRetryGen = -1; // 다시 읽기가 끝남
         if (g != gen || !"playing".equals(state)) return;
+        if (ok && lineIdx == stuckLine && currentKey().equals(stuckKey)) {
+            setStuck(null, -1); // 멈췄던 줄을 끝까지 읽음
+        }
         lineIdx++;
         speakCurrent();
     }

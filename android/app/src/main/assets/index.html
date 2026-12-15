@@ -343,7 +343,7 @@ function maybeAutoStart(){
 
 window.onNative = function(e){
   if (!e || !e.type) return;
-  if (e.type === 'state') { if (e.state === 'playing' && $('errText').textContent.indexOf('인터넷이 필요한 목소리') === 0) $('err').hidden = true; S.state = e.state; if (e.key) S.key = e.key; if (typeof e.line === 'number') S.line = e.line; if (e.state !== 'countdown') $('cd').hidden = true; }
+  if (e.type === 'state') { if (e.state === 'playing' && /^(인터넷이 필요한 목소리|이 줄을 읽지 못해|음성 엔진이 응답하지 않아)/.test($('errText').textContent)) $('err').hidden = true; S.state = e.state; if (e.key) S.key = e.key; if (typeof e.line === 'number') S.line = e.line; if (e.state !== 'countdown') $('cd').hidden = true; }
   else if (e.type === 'lesson') { S.key = e.key; S.line = e.line || 0; $('cd').hidden = true; }
   else if (e.type === 'line') { S.key = e.key; S.line = e.line; }
   else if (e.type === 'countdown') { S.state = 'countdown'; S.key = e.key; S.line = 0; $('cd').hidden = false; $('cd').textContent = '⏱ ' + e.left + '초 후 다음 레슨: ' + label(e.key) + ' (❚❚ 누르면 멈춤)'; }
