@@ -8,6 +8,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ResolveInfo;
 import android.content.pm.ServiceInfo;
 import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
@@ -23,12 +24,16 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
+import android.speech.tts.Voice;
 
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * 레슨을 소리로 읽어 주는 포그라운드 서비스.
@@ -37,7 +42,7 @@ import java.util.Locale;
  * 재생 목록(playlist)은 화면(WebView)이 만들어서 넘겨주고,
  * 이 서비스는 "줄(line) 단위로 읽기 → 레슨 끝나면 3초 카운트다운 → 다음 레슨"만 책임집니다.
  */
-public class TtsService extends Service implements TextToSpeech.OnInitListener {
+public class TtsService extends Service {
 
     public interface Listener {
         void onEvent(String json);
@@ -56,11 +61,20 @@ public class TtsService extends Service implements TextToSpeech.OnInitListener {
     private static final String CHANNEL_ID = "lesson_playback";
     private static final int NOTI_ID = 1001;
     private static final int COUNTDOWN_SECONDS = 3;
+    private static final String SAMPLE_TEXT = "안녕하세요, 출퇴근 레슨입니다. 오늘도 귀로 쉽고 재밌게 공부해 볼까요?";
+    private static final String SAMPLE_ID = "sample";
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private TextToSpeech tts;
     private boolean ttsReady = false;
     private Runnable afterReady;
+    private String enginePkg;               // 사용자가 고른 TTS 엔진 (null = 휴대폰 기본 엔진)
+    private volatile String voicesJson = "{\"ready\":false}"; // 화면에 보여 줄 엔진·목소리 목록
+    private boolean initFailed = false;     // 기본 엔진까지 시작하지 못함
+    private boolean networkFallback = false; // 인터넷 목소리가 실패해 기기 내장 목소리로 잠시 바꿨는지
+    private int fallbackRetryGen = -1;       // 내장 목소리로 같은 줄을 다시 읽는 발화의 세대 번호
+    private boolean destroyed = false;
+    private String connectedEngine = "";    // 실제로 연결한 엔진 패키지(기본 엔진이면 그때의 기본값)
 
     private MediaSession session;
     private AudioManager audioManager;
@@ -126,7 +140,14 @@ public class TtsService extends Service implements TextToSpeech.OnInitListener {
                 .setOnAudioFocusChangeListener(change -> main.post(() -> onFocusChange(change)))
                 .build();
 
-        tts = new TextToSpeech(this, this);
+        String savedEngine = prefs(this).getString("ttsEngine", "");
+        enginePkg = savedEngine.isEmpty() ? null : savedEngine;
+        if (enginePkg != null && !isEngineInstalled(enginePkg)) {
+            // 고른 엔진이 지워졌으면 다른 엔진에 대신 연결되기 전에 저장값을 정리합니다.
+            prefs(this).edit().remove("ttsEngine").remove("ttsVoice").apply();
+            enginePkg = null;
+        }
+        createTts(enginePkg);
 
         if (pendingPlay != null) {
             String p = pendingPlay;
@@ -135,9 +156,41 @@ public class TtsService extends Service implements TextToSpeech.OnInitListener {
         }
     }
 
-    @Override
-    public void onInit(int status) {
+    /**
+     * TTS 엔진을 (다시) 만듭니다. engine이 null이면 휴대폰 기본 엔진.
+     * 초기화 결과는 항상 메인 스레드에서, 지금 쓰는 인스턴스의 것만 처리합니다
+     * (엔진을 바꾼 직후 예전 엔진의 늦은 응답이 와도 무시).
+     */
+    private void createTts(String engine) {
+        ttsReady = false;
+        initFailed = false;
+        networkFallback = false;
+        fallbackRetryGen = -1;
+        final TextToSpeech[] holder = new TextToSpeech[1];
+        TextToSpeech.OnInitListener l = status -> main.post(() -> {
+            if (!destroyed && holder[0] != null && holder[0] == tts) onTtsInit(status);
+        });
+        holder[0] = engine == null ? new TextToSpeech(this, l) : new TextToSpeech(this, l, engine);
+        tts = holder[0];
+        String d = engine != null ? engine : tts.getDefaultEngine();
+        connectedEngine = d == null ? "" : d;
+    }
+
+    private void onTtsInit(int status) {
         if (status != TextToSpeech.SUCCESS) {
+            if (enginePkg != null) {
+                // 고른 엔진이 지워졌거나 시작이 안 되면 기본 엔진으로 되돌립니다.
+                prefs(this).edit().remove("ttsEngine").remove("ttsVoice").apply();
+                enginePkg = null;
+                tts.shutdown();
+                createTts(null);
+                return;
+            }
+            initFailed = true;
+            voicesJson = "{\"ready\":false,\"failed\":true}";
+            emit("{\"type\":\"voices\"}");
+            afterReady = null;
+            if (!"idle".equals(state)) stopPlayback(); // 위치는 저장된 채로 재생 상태·알림 정리
             emitError("휴대폰의 음성 읽기(TTS) 엔진을 시작하지 못했어요. 설정 > 접근성 > 텍스트 음성 변환을 확인해 주세요.");
             return;
         }
@@ -145,6 +198,8 @@ public class TtsService extends Service implements TextToSpeech.OnInitListener {
         if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
             emitError("한국어 음성 데이터가 없어요. 설정 > 텍스트 음성 변환에서 한국어 음성을 내려받아 주세요.");
         }
+        applyVoice();
+        tts.setSpeechRate(rate);
         tts.setAudioAttributes(new AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -152,9 +207,12 @@ public class TtsService extends Service implements TextToSpeech.OnInitListener {
         tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
             @Override public void onStart(String utteranceId) { }
             @Override public void onDone(String utteranceId) { main.post(() -> onUtteranceDone(utteranceId)); }
-            @Override public void onError(String utteranceId) { main.post(() -> onUtteranceDone(utteranceId)); }
+            @Override public void onError(String utteranceId) { main.post(() -> onUtteranceError(utteranceId, TextToSpeech.ERROR)); }
+            @Override public void onError(String utteranceId, int errorCode) { main.post(() -> onUtteranceError(utteranceId, errorCode)); }
         });
         ttsReady = true;
+        refreshVoicesJson();
+        emit("{\"type\":\"voices\"}");
         if (afterReady != null) {
             Runnable r2 = afterReady;
             afterReady = null;
@@ -184,6 +242,9 @@ public class TtsService extends Service implements TextToSpeech.OnInitListener {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
+        afterReady = null;
+        ttsReady = false;
         main.removeCallbacks(countdownTick);
         if (tts != null) {
             tts.stop();
@@ -219,6 +280,7 @@ public class TtsService extends Service implements TextToSpeech.OnInitListener {
     }
 
     public void pausePlayback() {
+        afterReady = null; // 엔진 준비를 기다리던 재생·예시는 취소
         if ("countdown".equals(state)) {
             main.removeCallbacks(countdownTick);
             state = "paused"; // lessonIdx는 이미 다음 레슨을 가리킴
@@ -248,6 +310,7 @@ public class TtsService extends Service implements TextToSpeech.OnInitListener {
     }
 
     public void stopPlayback() {
+        afterReady = null;
         gen++;
         main.removeCallbacks(countdownTick);
         if (tts != null) tts.stop();
@@ -271,6 +334,185 @@ public class TtsService extends Service implements TextToSpeech.OnInitListener {
 
     public void setAutoNext(boolean v) {
         autoNext = v;
+    }
+
+    /** 화면의 "목소리 고르기"에 보여 줄 목록(JSON). 메인 스레드에서 만들어 둔 것을 돌려줍니다. */
+    String voicesJson() {
+        return voicesJson;
+    }
+
+    /**
+     * 목소리를 바꾸고 기억합니다. 엔진이 다르면 엔진을 새로 띄운 뒤 적용합니다.
+     * 읽는 중이면 지금 줄부터 새 목소리로 이어 읽고, 아니면 예시 문장을 들려줍니다.
+     */
+    public void setVoice(String engine, String voiceName) {
+        if (engine == null || engine.isEmpty() || !isEngineInstalled(engine)) return;
+        prefs(this).edit()
+                .putString("ttsEngine", engine)
+                .putString("ttsVoice", voiceName == null ? "" : voiceName)
+                .apply();
+        if (ttsReady && engine.equals(currentEngine())) {
+            enginePkg = engine;
+            networkFallback = false;
+            fallbackRetryGen = -1;
+            applyVoice();
+            refreshVoicesJson();
+            emit("{\"type\":\"voices\"}");
+            continueWithNewVoice();
+            return;
+        }
+        reconnect(engine, true);
+    }
+
+    /**
+     * 엔진을 새로 연결합니다. 지금 읽던 것은 멈추되 위치·상태는 그대로 두고,
+     * 준비되면 재생 중이었으면 이어 읽고, sample이면(사용자가 고른 경우) 예시를 들려줍니다.
+     */
+    private void reconnect(String engine, boolean sample) {
+        gen++;
+        if (tts != null) {
+            tts.stop();
+            tts.shutdown();
+        }
+        enginePkg = engine;
+        voicesJson = "{\"ready\":false}";
+        emit("{\"type\":\"voices\"}");
+        final boolean wasPlaying = "playing".equals(state);
+        if (afterReady == null) { // 시작 대기 중인 재생이 있으면 그대로 둠
+            afterReady = () -> {
+                if ("playing".equals(state)) speakCurrent();
+                else if (sample && !wasPlaying) continueWithNewVoice(); // 바꾸는 사이 일시정지했으면 예시도 생략
+            };
+        }
+        createTts(engine);
+    }
+
+    private void retryInit() {
+        if (tts != null) tts.shutdown();
+        createTts(enginePkg);
+    }
+
+    private void continueWithNewVoice() {
+        if ("playing".equals(state)) {
+            speakCurrent();
+        } else {
+            tts.setSpeechRate(rate);
+            tts.speak(SAMPLE_TEXT, TextToSpeech.QUEUE_FLUSH, null, SAMPLE_ID);
+        }
+    }
+
+    /** 화면으로 돌아올 때(예: 휴대폰 음성 설정에서 목소리를 내려받고 복귀) 목록을 새로 만듭니다. */
+    public void refreshVoices() {
+        if (ttsReady) {
+            if (enginePkg == null) {
+                // 앱에서 엔진을 고른 적이 없고, 휴대폰 기본 엔진이 바뀌었으면 새 기본 엔진으로 다시 연결
+                String d = tts.getDefaultEngine();
+                if (d != null && !d.isEmpty() && !d.equals(connectedEngine)) {
+                    reconnect(null, false);
+                    return;
+                }
+            }
+            refreshVoicesJson();
+            emit("{\"type\":\"voices\"}");
+        } else if (initFailed) {
+            retryInit(); // 실패했던 엔진 초기화를 다시 시도 (대기 중인 재생 요청은 그대로 유지)
+        }
+    }
+
+    private boolean isEngineInstalled(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        try {
+            Intent i = new Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE);
+            for (ResolveInfo ri : getPackageManager().queryIntentServices(i, 0)) {
+                if (ri.serviceInfo != null && pkg.equals(ri.serviceInfo.packageName)) return true;
+            }
+        } catch (Exception ignored) { }
+        return false;
+    }
+
+    private String currentEngine() {
+        return enginePkg != null ? enginePkg : connectedEngine;
+    }
+
+    private List<Voice> koreanVoices() {
+        List<Voice> out = new ArrayList<>();
+        Set<Voice> all;
+        try {
+            all = tts.getVoices();
+        } catch (Exception e) {
+            return out;
+        }
+        if (all == null) return out;
+        for (Voice v : all) {
+            if (v == null || v.getLocale() == null) continue;
+            if (!"ko".equals(v.getLocale().getLanguage())) continue;
+            Set<String> f = v.getFeatures();
+            if (f != null && f.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) continue;
+            out.add(v);
+        }
+        // 음질 높은 순 → 인터넷 필요 없는 것 먼저 → 이름순
+        out.sort((a, b) -> {
+            if (a.getQuality() != b.getQuality()) return b.getQuality() - a.getQuality();
+            if (a.isNetworkConnectionRequired() != b.isNetworkConnectionRequired())
+                return a.isNetworkConnectionRequired() ? 1 : -1;
+            return a.getName().compareTo(b.getName());
+        });
+        return out;
+    }
+
+    /**
+     * 저장된 목소리가 있으면 그것을, 없으면 이 엔진의 한국어 목소리 중
+     * 인터넷 없이 쓸 수 있는 가장 좋은 음질의 목소리를 고릅니다(기본 목소리보다 나을 때만).
+     */
+    private void applyVoice() {
+        List<Voice> ko = koreanVoices();
+        if (ko.isEmpty()) return;
+        String want = prefs(this).getString("ttsVoice", "");
+        if (!want.isEmpty()) {
+            for (Voice v : ko) {
+                if (want.equals(v.getName())) { tts.setVoice(v); return; }
+            }
+        }
+        Voice best = bestLocal(ko);
+        if (best == null) return;
+        Voice cur = null;
+        try { cur = tts.getVoice(); } catch (Exception ignored) { }
+        boolean curIsKo = cur != null && cur.getLocale() != null && "ko".equals(cur.getLocale().getLanguage());
+        if (!curIsKo || best.getQuality() > cur.getQuality()) tts.setVoice(best);
+    }
+
+    private static Voice bestLocal(List<Voice> ko) {
+        for (Voice v : ko) {
+            if (!v.isNetworkConnectionRequired()) return v; // 이미 음질 높은 순으로 정렬됨
+        }
+        return null;
+    }
+
+    private void refreshVoicesJson() {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("ready", true);
+            o.put("engine", currentEngine());
+            JSONArray engines = new JSONArray();
+            for (TextToSpeech.EngineInfo e : tts.getEngines()) {
+                engines.put(new JSONObject().put("name", e.name).put("label", e.label));
+            }
+            o.put("engines", engines);
+            Voice cur = null;
+            try { cur = tts.getVoice(); } catch (Exception ignored) { }
+            o.put("voice", cur != null ? cur.getName() : "");
+            JSONArray voices = new JSONArray();
+            for (Voice v : koreanVoices()) {
+                voices.put(new JSONObject()
+                        .put("name", v.getName())
+                        .put("q", v.getQuality())
+                        .put("net", v.isNetworkConnectionRequired()));
+            }
+            o.put("voices", voices);
+        } catch (Exception e) {
+            return;
+        }
+        voicesJson = o.toString();
     }
 
     public void nextSection() {
@@ -332,6 +574,7 @@ public class TtsService extends Service implements TextToSpeech.OnInitListener {
     private void startPlayback() {
         if (!ttsReady) {
             afterReady = this::startPlayback;
+            if (initFailed) retryInit();
             return;
         }
         audioManager.requestAudioFocus(focusRequest);
@@ -374,12 +617,58 @@ public class TtsService extends Service implements TextToSpeech.OnInitListener {
         }
     }
 
+    /**
+     * 읽기 실패. 인터넷이 필요한 목소리가 (터널 등에서) 실패하면 같은 줄을 기기 내장 목소리로
+     * 한 번 다시 읽습니다. 바꿀 목소리가 없거나 다시 읽기도 실패하면 그 줄에서 멈춥니다
+     * (못 들은 레슨이 "들음"으로 기록되지 않게). 기기 내장 목소리의 실패는 예전처럼 그 줄을 건너뜁니다.
+     */
+    private void onUtteranceError(String id, int code) {
+        if (!destroyed && ttsReady && isCurrentUtterance(id)) {
+            boolean retrying = fallbackRetryGen == gen; // 내장 목소리로 다시 읽던 줄이 또 실패
+            Voice cur = null;
+            try { cur = tts.getVoice(); } catch (Exception ignored) { }
+            boolean netErr = code == TextToSpeech.ERROR_NETWORK || code == TextToSpeech.ERROR_NETWORK_TIMEOUT
+                    || (cur != null && cur.isNetworkConnectionRequired());
+            if (netErr && !retrying && !networkFallback) {
+                Voice local = bestLocal(koreanVoices());
+                if (local != null && tts.setVoice(local) == TextToSpeech.SUCCESS) {
+                    networkFallback = true;
+                    refreshVoicesJson(); // 목록에도 실제로 쓰는 목소리를 표시
+                    emit("{\"type\":\"voices\"}");
+                    speakCurrent(); // 줄 위치 그대로 다시 읽기
+                    fallbackRetryGen = gen;
+                    return;
+                }
+            }
+            if (netErr || retrying) {
+                fallbackRetryGen = -1;
+                pausePlayback(); // 지금 줄에서 멈춤(위치 저장)
+                emitError("인터넷이 필요한 목소리를 읽지 못해 멈췄어요. 통신이 되면 ▶를 누르거나, 🗣 목소리 고르기에서 기기 내장 목소리를 골라 주세요.");
+                return;
+            }
+        }
+        onUtteranceDone(id);
+    }
+
+    private boolean isCurrentUtterance(String id) {
+        if (id == null) return false;
+        int colon = id.indexOf(':');
+        if (colon < 0) return false;
+        try {
+            return Integer.parseInt(id.substring(0, colon)) == gen && "playing".equals(state);
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
     private void onUtteranceDone(String id) {
+        if (destroyed) return;
         if (id == null) return;
         int colon = id.indexOf(':');
         if (colon < 0) return;
         int g;
         try { g = Integer.parseInt(id.substring(0, colon)); } catch (NumberFormatException e) { return; }
+        if (g == fallbackRetryGen) fallbackRetryGen = -1; // 다시 읽기가 끝남
         if (g != gen || !"playing".equals(state)) return;
         lineIdx++;
         speakCurrent();
@@ -408,6 +697,10 @@ public class TtsService extends Service implements TextToSpeech.OnInitListener {
     }
 
     private void onFocusChange(int change) {
+        boolean loss = change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT;
+        if (loss && !"playing".equals(state) && tts != null && ttsReady) {
+            tts.stop(); // 일시정지 중 듣던 예시 문장도 안내 음성과 겹치지 않게 멈춤
+        }
         if (change == AudioManager.AUDIOFOCUS_LOSS) {
             resumeOnFocusGain = false;
             pausePlayback();

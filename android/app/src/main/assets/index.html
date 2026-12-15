@@ -56,7 +56,8 @@ button{font:inherit;color:inherit}
 .err span{flex:1}
 .foot{font-size:12px;color:var(--mute);text-align:center}
 /* reader */
-#reader{position:fixed;inset:0;background:var(--bg);overflow:auto;display:flex;flex-direction:column}
+#reader,#voice{position:fixed;inset:0;background:var(--bg);overflow:auto;display:flex;flex-direction:column}
+.vhint{font-size:15px;color:var(--mute);line-height:1.6}
 .rbar{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;padding:10px 16px;z-index:2}
 .rbar .sp{flex:1}
 .rmeta{font:13px ui-monospace,monospace;color:var(--mute)}
@@ -122,6 +123,7 @@ button{font:inherit;color:inherit}
   <div class="sub">
     <button class="btn" id="optAuto" aria-pressed="true">끝나면 3초 후 다음 레슨</button>
     <button class="btn" id="optStart" aria-pressed="true">앱 열면 바로 읽기</button>
+    <button class="btn" id="voiceBtn">🗣 목소리 고르기</button>
   </div>
 
   <div id="pickBox">
@@ -145,6 +147,15 @@ button{font:inherit;color:inherit}
   </div>
   <article class="md" id="rBody"></article>
   <div class="rplay"><button class="btn" id="rPlay">🔊 이 레슨 듣기</button></div>
+</div>
+
+<div id="voice" hidden>
+  <div class="rbar">
+    <button class="btn" id="vBack">← 닫기</button>
+    <span class="sp"></span>
+    <span class="rmeta">🗣 목소리 고르기</span>
+  </div>
+  <div class="md" id="vBody"></div>
 </div>
 
 <script src="marked.min.js"></script>
@@ -332,7 +343,7 @@ function maybeAutoStart(){
 
 window.onNative = function(e){
   if (!e || !e.type) return;
-  if (e.type === 'state') { S.state = e.state; if (e.key) S.key = e.key; if (typeof e.line === 'number') S.line = e.line; if (e.state !== 'countdown') $('cd').hidden = true; }
+  if (e.type === 'state') { if (e.state === 'playing' && $('errText').textContent.indexOf('인터넷이 필요한 목소리') === 0) $('err').hidden = true; S.state = e.state; if (e.key) S.key = e.key; if (typeof e.line === 'number') S.line = e.line; if (e.state !== 'countdown') $('cd').hidden = true; }
   else if (e.type === 'lesson') { S.key = e.key; S.line = e.line || 0; $('cd').hidden = true; }
   else if (e.type === 'line') { S.key = e.key; S.line = e.line; }
   else if (e.type === 'countdown') { S.state = 'countdown'; S.key = e.key; S.line = 0; $('cd').hidden = false; $('cd').textContent = '⏱ ' + e.left + '초 후 다음 레슨: ' + label(e.key) + ' (❚❚ 누르면 멈춤)'; }
@@ -340,6 +351,7 @@ window.onNative = function(e){
   else if (e.type === 'end') { loadHeard(); setStatus('재생 목록을 다 들었어요! 수고했어요 👏'); }
   else if (e.type === 'error') { $('err').hidden = false; $('errText').textContent = e.message; }
   else if (e.type === 'needPlaylist') { startScope(); return; }
+  else if (e.type === 'voices') { if ($('status').textContent === '음성 엔진을 바꾸는 중…') setStatus(''); renderVoices(); return; }
   render();
 };
 
@@ -433,7 +445,44 @@ function renderReaderBtn(){
   $('rPlay').textContent = on ? '❚❚ 일시정지' : '🔊 이 레슨 듣기';
 }
 function closeReader(){ $('reader').hidden = true; readerKey = null; }
-window.onBack = function(){ if (!$('reader').hidden) { closeReader(); return true; } return false; };
+window.onBack = function(){
+  if (!$('voice').hidden) { $('voice').hidden = true; return true; }
+  if (!$('reader').hidden) { closeReader(); return true; }
+  return false;
+};
+
+// ---------------------------------------------------------------- 목소리 고르기
+function voiceQuality(v){
+  var q = v.q >= 500 ? '최고 음질' : v.q >= 400 ? '고음질' : v.q >= 300 ? '보통 음질' : '기본 음질';
+  return q + (v.net ? ' · 인터넷 필요' : ' · 기기 내장');
+}
+function voiceCode(name){ return String(name || '').replace(/^ko[-_]kr[-_]?(x-)?/i, '') || name; }
+function renderVoices(){
+  if ($('voice').hidden) return;
+  var d = {}; try { d = JSON.parse(N ? N.getVoices() : '{}') || {}; } catch(e){ d = {}; }
+  var h = '<h1>🗣 목소리 고르기</h1><p class="vhint">목소리를 누르면 바로 바뀌고, 예시 문장을 들려줘요. 읽는 중이면 지금 문장부터 새 목소리로 이어 읽어요. 고른 목소리는 다음에도 그대로 써요.</p>';
+  if (!N) h += '<p class="vhint">앱에서만 고를 수 있어요.</p>';
+  else if (d.failed) h += '<p class="vhint" style="color:var(--warn)">휴대폰의 음성 읽기(TTS) 엔진을 시작하지 못했어요. 아래 버튼으로 휴대폰 음성 설정을 열어 엔진과 한국어 음성을 확인해 주세요. 앱으로 돌아오면 다시 시도해요.</p>';
+  else if (!d.ready) h += '<p class="vhint">음성 엔진을 준비하는 중이에요…</p>';
+  else {
+    var engines = d.engines || [], voices = d.voices || [];
+    if (engines.length > 1) {
+      h += '<div class="h3">음성 엔진</div><div class="sub" style="margin:12px 0 20px">' + engines.map(function(e){
+        return '<button class="btn" data-eng="' + esc(e.name) + '" aria-pressed="' + (e.name === d.engine) + '">' + esc(e.label || e.name) + '</button>';
+      }).join('') + '</div>';
+    }
+    h += '<div class="h3">한국어 목소리</div>';
+    if (!voices.length) h += '<p class="vhint">이 엔진에는 설치된 한국어 목소리가 없어요. 아래 버튼으로 휴대폰 음성 설정에서 한국어 음성을 내려받아 주세요.</p>';
+    else h += '<ul class="list" style="margin-top:12px">' + voices.map(function(v, i){
+      var on = v.name === d.voice;
+      return '<li><button class="q' + (on ? ' cur' : '') + '" data-v="' + esc(v.name) + '" aria-pressed="' + on + '"><span class="n">' + (on ? '✓ ' : '') + '목소리 ' + (i + 1) + '</span><span class="t">' + esc(voiceQuality(v)) + '</span><span class="d">' + esc(voiceCode(v.name)) + '</span></button></li>';
+    }).join('') + '</ul>';
+    if (voices.some(function(v){ return v.net; })) h += '<p class="vhint">"인터넷 필요" 목소리는 더 자연스러운 대신, 터널처럼 통신이 끊기는 곳에서는 잠깐 멈추거나 기본 목소리로 바뀔 수 있어요.</p>';
+  }
+  h += '<button class="btn" id="vSys" style="margin-top:18px;width:100%">휴대폰 음성 설정 열기 (목소리 내려받기)</button>';
+  $('vBody').innerHTML = h;
+}
+function openVoices(){ $('voice').hidden = false; $('voice').scrollTop = 0; renderVoices(); }
 
 // ---------------------------------------------------------------- 이벤트
 $('play').onclick = function(){
@@ -482,6 +531,18 @@ $('rPlay').onclick = function(){
 };
 $('refresh').onclick = function(){ setStatus('새 레슨을 확인하는 중…'); if (N) N.refresh(); };
 $('ttsSet').onclick = function(){ if (N) N.openTtsSettings(); };
+$('voiceBtn').onclick = openVoices;
+$('vBack').onclick = function(){ $('voice').hidden = true; };
+$('vBody').onclick = function(e){
+  if (!N) return;
+  if (e.target.id === 'vSys') { N.openTtsSettings(); return; }
+  var eb = e.target.closest('[data-eng]');
+  if (eb) { if (eb.getAttribute('aria-pressed') !== 'true') { N.setVoice(eb.dataset.eng, ''); setStatus('음성 엔진을 바꾸는 중…'); } return; }
+  var vb = e.target.closest('[data-v]');
+  if (!vb) return;
+  var d = {}; try { d = JSON.parse(N.getVoices()) || {}; } catch(err){}
+  if (d.engine) N.setVoice(d.engine, vb.dataset.v);
+};
 $('resetHeard').onclick = function(){
   if (!confirm('들음 기록을 모두 지울까요? 처음부터 다시 들을 수 있어요.')) return;
   if (N) N.setHeard('[]'); else ls.set('heard', '[]');

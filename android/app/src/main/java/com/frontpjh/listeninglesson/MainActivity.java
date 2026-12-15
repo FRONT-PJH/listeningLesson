@@ -68,6 +68,14 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        // 휴대폰 음성 설정에서 목소리를 내려받고 돌아온 경우 목록을 새로 고칩니다.
+        TtsService sv = service();
+        if (sv != null) sv.refreshVoices();
+    }
+
+    @Override
     protected void onDestroy() {
         TtsService.listener = null;
         if (web != null) web.destroy();
@@ -213,6 +221,19 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void setAutoNext(boolean v) {
             runOnUiThread(() -> { TtsService sv = service(); if (sv != null) sv.setAutoNext(v); });
+        }
+
+        /** 고를 수 있는 TTS 엔진·한국어 목소리 목록(JSON). 엔진 준비 전이면 {"ready":false} */
+        @JavascriptInterface
+        public String getVoices() {
+            TtsService sv = service();
+            return sv != null ? sv.voicesJson() : "{\"ready\":false}";
+        }
+
+        /** 목소리를 바꾸고 기억합니다(다음 실행 때도 유지). */
+        @JavascriptInterface
+        public void setVoice(String engine, String voiceName) {
+            runOnUiThread(() -> { TtsService sv = service(); if (sv != null) sv.setVoice(engine, voiceName); });
         }
 
         @JavascriptInterface
