@@ -128,6 +128,16 @@ public class MainActivity extends Activity {
             return readCache();
         }
 
+        /** APK 안에 함께 넣은 레슨(빌드 시 data/lessons.json 복사) */
+        @JavascriptInterface
+        public String loadBundled() {
+            try (InputStream in = getAssets().open("lessons.json")) {
+                return new String(readAll(in), StandardCharsets.UTF_8);
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
         @JavascriptInterface
         public void refresh() {
             new Thread(() -> {

@@ -46,3 +46,10 @@ android {
         checkReleaseBuilds false
     }
 }
+
+// 빌드할 때 저장소의 data/lessons.json 을 APK 안(assets)에 함께 넣어요.
+def copyLessons = tasks.register('copyLessons', Copy) {
+    from rootProject.file('../data/lessons.json')
+    into file('src/main/assets')
+}
+preBuild.dependsOn copyLessons

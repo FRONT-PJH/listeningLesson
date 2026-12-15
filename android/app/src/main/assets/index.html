@@ -197,12 +197,14 @@ function setLessons(arr){
 }
 window.onLessons = function(str){
   var before = Object.keys(lessons).length;
-  try { setLessons(JSON.parse(str)); } catch(e){ return; }
+  var arr; try { arr = JSON.parse(str); } catch(e){ return; }
+  if (!Array.isArray(arr) || arr.length < before) { setStatus('앱에 들어 있는 레슨이 더 최신이라 그대로 들어요.'); return; }
+  setLessons(arr);
   var after = Object.keys(lessons).length;
   setStatus(after > before && before > 0 ? '🆕 새 레슨 ' + (after - before) + '개가 도착했어요!' : '최신 레슨을 받아왔어요.');
   maybeAutoStart();
 };
-window.onLessonsError = function(){ setStatus(Object.keys(lessons).length ? '인터넷 연결이 없어 저장된 레슨으로 들어요.' : '레슨을 받아오지 못했어요. 인터넷 연결을 확인해 주세요.', true); };
+window.onLessonsError = function(){ setStatus(Object.keys(lessons).length ? '앱에 들어 있는 레슨으로 들어요. (새 레슨은 GitHub 업로드 후 받아와요)' : '레슨을 받아오지 못했어요. 인터넷 연결을 확인해 주세요.', true); };
 
 function playlistAll(){
   return Object.keys(lessons).map(function(k){ var l = lessons[k]; return {key:k, t:l.track, n:l.n, date:l.date}; })
@@ -492,8 +494,10 @@ render = function(){ _render(); if (!$('reader').hidden) renderReaderBtn(); };
 // ---------------------------------------------------------------- 시작
 loadHeard();
 if (N) {
-  var cached = N.loadCache();
-  if (cached) { try { setLessons(JSON.parse(cached)); } catch(e){} }
+  var pickArr = function(str){ try { var a = JSON.parse(str || '[]'); return Array.isArray(a) ? a : []; } catch(e){ return []; } };
+  var fromCache = pickArr(N.loadCache());
+  var fromApk = pickArr(N.loadBundled ? N.loadBundled() : '');
+  setLessons(fromCache.length >= fromApk.length ? fromCache : fromApk); // 더 많은 쪽 사용
   try { var st = JSON.parse(N.getState()); if (st.state) { S.state = st.state; if (st.key) S.key = st.key; S.line = st.line || 0; } } catch(e){}
   render();
   maybeAutoStart();     // 저장된 레슨으로 바로 시작

@@ -6,3 +6,4 @@ android/local.properties
 *.iml
 .idea/
 .DS_Store
+android/app/src/main/assets/lessons.json
